@@ -1,6 +1,7 @@
 {
   "eztv": {
     "name": "EZTV",
+    "flaresolverr": true,
     "url": "https://eztvx.to/search/{{query}}",
     "list": "table tr.forum_header_border",
     "result": {
@@ -53,6 +54,7 @@
   },
   "uindex": {
     "name": "uindex",
+    "flaresolverr": true,
     "url": "https://uindex.org/search.php?search={{query}}",
     "list": "table.maintable tr:not(:first-child)",
     "result": {

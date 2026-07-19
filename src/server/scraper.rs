@@ -1,5 +1,6 @@
 use crate::engine::build_http_client;
 use crate::server::types::AppResult;
+use serde_json::Value;
 
 pub async fn load_scraper_config(
     remote_url: &str,
@@ -39,12 +40,73 @@ pub async fn load_scraper_config(
     }
 }
 
+/// Fetch a URL body, optionally routing the request through a FlareSolverr
+/// instance to bypass Cloudflare / JS challenges. When FlareSolverr is not
+/// configured (or fails) the request falls back to a direct HTTP GET.
+async fn fetch_body(
+    client: &reqwest::Client,
+    fs_client: &reqwest::Client,
+    fs_base: &Option<String>,
+    use_fs: bool,
+    url: &str,
+    headers: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Option<String> {
+    if use_fs {
+        if let Some(base) = fs_base {
+            let endpoint = format!("{}/v1", base.trim_end_matches('/'));
+            let mut payload = serde_json::json!({
+                "cmd": "request.get",
+                "url": url,
+                "maxTimeout": 60000,
+            });
+            if let Some(h) = headers {
+                let h_map: serde_json::Map<String, serde_json::Value> = h
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        v.as_str()
+                            .map(|s| (k.clone(), serde_json::Value::String(s.to_string())))
+                    })
+                    .collect();
+                payload["headers"] = serde_json::Value::Object(h_map);
+            }
+            if let Ok(r) = fs_client.post(&endpoint).json(&payload).send().await
+                && let Ok(v) = r.json::<serde_json::Value>().await
+                && v.get("status").and_then(|s| s.as_str()) == Some("ok")
+            {
+                if let Some(body) = v
+                    .get("solution")
+                    .and_then(|s| s.get("response"))
+                    .and_then(|r| r.as_str())
+                {
+                    return Some(body.to_string());
+                }
+            }
+            tracing::warn!("FlareSolverr request failed for {url}, falling back to direct");
+        }
+    }
+
+    let mut rb = client.get(url);
+    if let Some(h) = headers {
+        for (k, v) in h {
+            if let Some(s) = v.as_str() {
+                rb = rb.header(k, s);
+            }
+        }
+    }
+    rb.send().await.ok()?.text().await.ok()
+}
+
 pub async fn search_scraper(
     query: &str,
     provider: Option<String>,
     config: &serde_json::Map<String, serde_json::Value>,
 ) -> AppResult<Vec<serde_json::Value>> {
     let client = build_http_client();
+    let fs_base = std::env::var("FLARESOLVERR_URL").ok().filter(|s| !s.is_empty());
+    let fs_client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(90))
+        .build()
+        .unwrap_or_else(|_| build_http_client());
     let mut items: Vec<serde_json::Value> = vec![];
 
     let providers: Vec<String> = if let Some(p) = provider {
@@ -72,6 +134,8 @@ pub async fn search_scraper(
             let p_name = p.clone();
             let re_page = re_page.clone();
             let search_semaphore = search_semaphore.clone();
+            let fs_base = fs_base.clone();
+            let fs_client = fs_client.clone();
             futures.push(async move {
                 let _permit = search_semaphore.acquire().await;
                 let url_tpl = p_conf.get("url").and_then(|v| v.as_str()).unwrap_or("");
@@ -84,55 +148,84 @@ pub async fn search_scraper(
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
 
-                let mut rb = client.get(&url);
-                if let Some(headers_obj) = p_conf.get("headers").and_then(|v| v.as_object()) {
-                    for (h_key, h_val) in headers_obj {
-                        if let Some(h_val_str) = h_val.as_str() {
-                            rb = rb.header(h_key, h_val_str);
-                        }
-                    }
-                }
+                let use_fs = p_conf
+                    .get("flaresolverr")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
 
-                if let Ok(resp) = rb.send().await {
+                let headers_obj = p_conf
+                    .get("headers")
+                    .and_then(|v| v.as_object())
+                    .cloned();
+
+                let body = fetch_body(
+                    &client,
+                    &fs_client,
+                    &fs_base,
+                    use_fs,
+                    &url,
+                    headers_obj.as_ref(),
+                )
+                .await;
+
+                if let Some(body) = body {
                     if is_json {
-                        if let Ok(json_val) = resp.json::<serde_json::Value>().await {
+                        if let Ok(json_val) =
+                            serde_json::from_str::<serde_json::Value>(&body)
+                        {
+                            let items_arr: &[serde_json::Value] = if let Value::Array(ref arr) = json_val {
+                                arr.as_slice()
+                            } else {
+                                let items_key = p_conf
+                                    .get("items")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("results");
+                                let arr = json_val
+                                    .get(items_key)
+                                    .and_then(|v| v.as_array());
+                                match arr {
+                                    Some(a) => a.as_slice(),
+                                    None => { return vec![]; }
+                                }
+                            };
+                            let res_obj = p_conf
+                                .get("result")
+                                .and_then(|v| v.as_object())
+                                .cloned()
+                                .unwrap_or_default();
                             let mut results = vec![];
-                            if let Some(items_arr) = json_val.as_array()
-                                && let Some(res_obj) =
-                                    p_conf.get("result").and_then(|v| v.as_object())
-                            {
-                                for item in items_arr {
-                                    let mut item_data = serde_json::Map::new();
-                                    for (key, mapping) in res_obj {
-                                        if let Some(val_str) = mapping.as_str()
-                                            && let Some(val) = item.get(val_str)
-                                        {
+                            for item in items_arr {
+                                let mut item_data = serde_json::Map::new();
+                                for (key, mapping) in &res_obj {
+                                    let val_str = mapping.as_str();
+                                    if let Some(val_str) = val_str {
+                                        if let Some(val) = item.get(val_str) {
                                             item_data.insert(key.clone(), val.clone());
                                         }
                                     }
-                                    if !item_data.is_empty() {
-                                        if !item_data.contains_key("magnet") {
-                                            if let Some(ih) = item_data
-                                                .get("infohash")
-                                                .or_else(|| item_data.get("info_hash"))
-                                                .and_then(|v| v.as_str())
-                                            {
-                                                item_data.insert(
-                                                    "magnet".to_string(),
-                                                    serde_json::json!(format!(
-                                                        "magnet:?xt=urn:btih:{}",
-                                                        ih
-                                                    )),
-                                                );
-                                            } else {
-                                                item_data.insert(
-                                                    "magnet".to_string(),
-                                                    serde_json::json!(""),
-                                                );
-                                            }
+                                }
+                                if !item_data.is_empty() {
+                                    if !item_data.contains_key("magnet") {
+                                        if let Some(ih) = item_data
+                                            .get("infohash")
+                                            .or_else(|| item_data.get("info_hash"))
+                                            .and_then(|v| v.as_str())
+                                        {
+                                            item_data.insert(
+                                                "magnet".to_string(),
+                                                serde_json::json!(format!(
+                                                    "magnet:?xt=urn:btih:{}",
+                                                    ih
+                                                )),
+                                            );
+                                        } else {
+                                            item_data.insert(
+                                                "magnet".to_string(),
+                                                serde_json::json!(""),
+                                            );
                                         }
-                                        results.push(serde_json::Value::Object(item_data));
                                     }
+                                    results.push(serde_json::Value::Object(item_data));
                                 }
                             }
                             for r in &mut results {
@@ -142,8 +235,8 @@ pub async fn search_scraper(
                             }
                             return results;
                         }
-                    } else if let Ok(html) = resp.text().await {
-                        let doc = scraper::Html::parse_document(&html);
+                    } else {
+                        let doc = scraper::Html::parse_document(&body);
                         let item_selector_str =
                             p_conf.get("list").and_then(|v| v.as_str()).unwrap_or("");
                         if let Ok(sel) = scraper::Selector::parse(item_selector_str) {
@@ -168,7 +261,7 @@ pub async fn search_scraper(
                                                 && r_str.starts_with('/')
                                             {
                                                 let row_text =
-                                                    element.text().collect::<Vec<_>>().join(" ");
+                                                    element.text().collect::<Vec<&str>>().join(" ");
                                                 if let Ok(re) =
                                                     regex::Regex::new(r_str.trim_matches('/'))
                                                     && let Some(caps) = re.captures(&row_text)
@@ -189,7 +282,7 @@ pub async fn search_scraper(
                                         if let Ok(s) = scraper::Selector::parse(selector_str)
                                             && let Some(found) = element.select(&s).next()
                                         {
-                                            let text = if let Some(a) = attr_or_regex {
+                                            let text = if let Some(a) = attr_or_regex.filter(|s| !s.is_empty()) {
                                                 if let Some(stripped) = a.strip_prefix('@') {
                                                     found
                                                         .value()
@@ -198,7 +291,7 @@ pub async fn search_scraper(
                                                         .to_string()
                                                 } else if a.starts_with('/') {
                                                     let full_text =
-                                                        found.text().collect::<Vec<_>>().join(" ");
+                                                        found.text().collect::<Vec<&str>>().join(" ");
                                                     let r_clean = a.trim_matches('/');
                                                     if let Ok(re) = regex::Regex::new(r_clean) {
                                                         re.captures(&full_text).map_or(
@@ -215,16 +308,15 @@ pub async fn search_scraper(
                                                     }
                                                 } else {
                                                     found
-                                                        .text()
-                                                        .collect::<Vec<_>>()
-                                                        .join(" ")
-                                                        .trim()
+                                                        .value()
+                                                        .attr(a)
+                                                        .unwrap_or("")
                                                         .to_string()
                                                 }
                                             } else {
                                                 found
                                                     .text()
-                                                    .collect::<Vec<_>>()
+                                                    .collect::<Vec<&str>>()
                                                     .join(" ")
                                                     .trim()
                                                     .to_string()
@@ -308,24 +400,35 @@ pub async fn search_scraper(
             let client = client.clone();
             let url_path = url_path.to_string();
             let follow_up_semaphore = follow_up_semaphore.clone();
+            let fs_base = fs_base.clone();
+            let fs_client = fs_client.clone();
+            let item_use_fs = config
+                .get(item_provider)
+                .and_then(|c| c.get("flaresolverr"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             follow_up_futures.push(async move {
                 let _permit = follow_up_semaphore.acquire().await;
                 let item_url_tpl = item_conf.get("url").and_then(|v| v.as_str()).unwrap_or("");
                 let item_url = item_url_tpl.replace("{{item}}", &url_path);
 
-                let mut rb = client.get(&item_url);
-                if let Some(headers_obj) = item_conf.get("headers").and_then(|v| v.as_object()) {
-                    for (h_key, h_val) in headers_obj {
-                        if let Some(h_val_str) = h_val.as_str() {
-                            rb = rb.header(h_key, h_val_str);
-                        }
-                    }
-                }
+                let item_headers = item_conf
+                    .get("headers")
+                    .and_then(|v| v.as_object())
+                    .cloned();
 
-                if let Ok(item_resp) = rb.send().await
-                    && let Ok(item_html) = item_resp.text().await
-                {
-                    let item_doc = scraper::Html::parse_document(&item_html);
+                let item_body = fetch_body(
+                    &client,
+                    &fs_client,
+                    &fs_base,
+                    item_use_fs,
+                    &item_url,
+                    item_headers.as_ref(),
+                )
+                .await;
+
+                if let Some(item_body) = item_body {
+                    let item_doc = scraper::Html::parse_document(&item_body);
                     if let Some(res_obj) = item_conf.get("result").and_then(|v| v.as_object()) {
                         let mut item_data = serde_json::Map::new();
                         for (key, val) in res_obj {
@@ -349,7 +452,7 @@ pub async fn search_scraper(
                                 } else {
                                     found
                                         .text()
-                                        .collect::<Vec<_>>()
+                                        .collect::<Vec<&str>>()
                                         .join(" ")
                                         .trim()
                                         .to_string()

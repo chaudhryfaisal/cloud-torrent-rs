@@ -1,6 +1,6 @@
 version: '3'
 services:
-  service.cloudtorrent:
+  cloudtorrent:
     image: octopustakopi/cloud-torrent-rs
     build: .
     restart: unless-stopped
@@ -11,6 +11,22 @@ services:
     environment:
       TITLE: "Cloud Torrent-rs"
       LISTEN: "0.0.0.0:3000"
+      FLARESOLVERR_URL: http://flaresolverr:8191
     volumes:
       - ./downloads:/app/downloads
       - ./cloud-torrent.yaml:/app/cloud-torrent.yaml
+
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:v3.5.0 
+    environment:
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      - LOG_FILE=${LOG_FILE:-none}
+      - LOG_HTML=${LOG_HTML:-false}
+      - CAPTCHA_SOLVER=${CAPTCHA_SOLVER:-none}
+      - TZ=America/New_York
+    volumes:
+      - flaresolverr_data:/config
+    restart: unless-stopped
+    logging: { options: { max-size: '50',  max-file: '5' } }
+volumes:
+  flaresolverr_data:

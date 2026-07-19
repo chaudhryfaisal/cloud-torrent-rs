@@ -2,6 +2,8 @@ pub mod handlers;
 pub mod middleware;
 pub mod rss;
 pub mod scraper;
+#[cfg(test)]
+mod scraper_test;
 pub mod state;
 pub mod types;
 
